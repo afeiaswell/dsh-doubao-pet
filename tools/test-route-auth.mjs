@@ -5,10 +5,16 @@
  *   node tools/test-route-auth.mjs
  */
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 // 路径含中文，必须用 fileURLToPath 解码，不能手工切 pathname
 const indexPath = fileURLToPath(new URL('../index.js', import.meta.url));
 const mod = await import(pathToFileURL(indexPath).href);
+
+// 用临时 outDir，避免测试写脏真实的 ~/.dsh 钉住状态与统计
+const outDir = mkdtempSync(path.join(tmpdir(), 'pet-routeauth-'));
 
 let handler = null;
 let tapIndex = null;
@@ -30,7 +36,7 @@ const fakeCtx = {
   },
 };
 
-mod.apply(fakeCtx, {});
+mod.apply(fakeCtx, { outDir });
 if (!handler) throw new Error('❌ 没注册路由');
 if (!tapIndex) throw new Error('❌ 没注册 tapIndex（token 无法下发）');
 

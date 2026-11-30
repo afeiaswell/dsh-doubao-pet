@@ -204,6 +204,11 @@ export function apply(ctx, config = {}) {
       } catch { /* 服务缺失 */ }
     }
     if (!base) { base = process.cwd(); source = 'process.cwd()'; }
+    // cwd 落在插件包内部时（例如从包目录跑测试），把基准提回工作区根，避免把插件目录当项目
+    if (base && path.resolve(base).toLowerCase().startsWith(PKG_DIR.toLowerCase())) {
+      base = path.resolve(PKG_DIR, '..', '..');
+      source = `${source}(climbed to workspace)`;
+    }
     pinBase(base);
     return { dir: path.join(base, 'art', 'ai', 'doubao_plugin'), source, base };
   };
