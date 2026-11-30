@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url';
 import {
   detectGateway, keyExists, listModels, probeModels, generateImage,
   billingModeOf, DEFAULT_MODEL, KNOWN_IMAGE_MODELS, PLAN_BASE, PAYG_BASE,
+  normalizeImages, referenceLimitFor, PetError,
+  MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES,
 } from './lib/ark.js';
 import { probeArkcli, probeDoubao, deployArkcli, probePlan, probePlanUsage, probeDoubaoQuota, relaunchDoubaoWithDebug } from './lib/env.js';
 const PKG_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -38,13 +40,17 @@ const CHARACTERS = [
 
 const ASSET_ALLOWLIST = new Set(CHARACTERS.flatMap((c) => Object.values(c.assets)));
 
-/** 官方单价（元/张），用于气泡里的开销折算；key 为去掉日期后缀的模型名 */
+/**
+ * 官方单价（元），用于气泡里的开销折算；key 为去掉日期后缀的模型名。
+ * inputPerImage：每张参考图的输入价；inputFirstFree：首张免费（5.0 pro 的官方口径）。
+ * 数据来源与 workspace 的 imgforge/pricing.json 一致（该文件标注了官方出处）。
+ */
 const PRICE = {
-  'doubao-seedream-5-0-flash': { flat: 0.12 },
-  'doubao-seedream-5-0-pro': { '2K': 0.30, '4K': 0.60, flat: 0.30 },
-  'doubao-seedream-5-5': { '2K': 0.13, '4K': 0.23, flat: 0.13 },
-  'doubao-seedream-4-5': { flat: 0.25 },
-  'doubao-seedream-4-0': { flat: 0.20 },
+  'doubao-seedream-5-0-flash': { flat: 0.12, inputPerImage: 0 },
+  'doubao-seedream-5-0-pro': { '2K': 0.30, '4K': 0.60, flat: 0.30, inputPerImage: 0.02, inputFirstFree: true },
+  'doubao-seedream-5-5': { '2K': 0.13, '4K': 0.23, flat: 0.13, inputPerImage: 0.05 },
+  'doubao-seedream-4-5': { flat: 0.25, inputPerImage: 0 },
+  'doubao-seedream-4-0': { flat: 0.20, inputPerImage: 0 },
 };
 
 function unitPrice(model, size) {
@@ -53,6 +59,24 @@ function unitPrice(model, size) {
   if (!row) return null;
   if (row[size] != null) return row[size];
   return row.flat != null ? row.flat : null;
+}
+
+/**
+ * 单次请求的完整成本（含参考图输入费）。
+ * @returns {{outputCny:(number|null), inputCny:(number|null), listCny:(number|null), priced:boolean}}
+ */
+function requestCost(model, size, inputImages = 0) {
+  const key = String(model || '').replace(/-\d{6}$/, '');
+  const row = PRICE[key];
+  if (!row) return { outputCny: null, inputCny: null, listCny: null, priced: false };
+  const out = row[size] != null ? row[size] : (row.flat != null ? row.flat : null);
+  let input = 0;
+  for (let i = 0; i < Number(inputImages || 0); i++) {
+    if (row.inputFirstFree && i === 0) continue;
+    input += Number(row.inputPerImage || 0);
+  }
+  const listCny = out == null ? null : out + input;
+  return { outputCny: out, inputCny: row.inputPerImage == null ? null : input, listCny, priced: true };
 }
 
 /** 读 PNG 的 IHDR 取宽高（素材是 PNG，不需要额外依赖） */
@@ -156,7 +180,7 @@ export function apply(ctx, config = {}) {
     try { return JSON.parse(readFileSync(statsFile(), 'utf8')); } catch { return { days: {} }; }
   }
 
-  function recordGeneration({ model, size, count, cash, list }) {
+  function recordGeneration({ model, size, count, cash, list, inputImages = 0, inputCny = null }) {
     const s = readPluginStats();
     const day = localDay(Date.now());
     s.days = s.days || {};
@@ -165,6 +189,11 @@ export function apply(ctx, config = {}) {
     a.count += count;
     a.cash += cash || 0;
     a.list += list || 0;
+    // 参考图账目：只加字段，旧记录没有这两个键时按 0 读
+    if (inputImages) {
+      a.inputImages = Number(a.inputImages || 0) + Number(inputImages);
+      if (inputCny != null) a.inputList = Number(a.inputList || 0) + Number(inputCny);
+    }
     try {
       mkdirSync(path.dirname(statsFile()), { recursive: true });
       writeFileSync(statsFile(), JSON.stringify(s, null, 2), 'utf8');
@@ -497,8 +526,17 @@ export function apply(ctx, config = {}) {
   /**
    * 本地豆包出图：调工作区里的 imgforge CLI（`doubao work`，走 CDP 驱动客户端工作模式）。
    * 只在这里起子进程，不改客户端状态；失败原因原样返回。
+   *
+   * 注意：`doubao work` 只接受 prompt，没有任何图片输入通道，
+   * 所以 local 路线**不支持参考图**，必须显式失败（不允许静默降级成文生图）。
    */
-  async function coreGenerateLocal({ prompt, count, fileBase } = {}) {
+  async function coreGenerateLocal({ prompt, count, fileBase, images = [] } = {}) {
+    if (images.length) {
+      throw new PetError(
+        'LOCAL_ROUTE_NO_REFERENCE',
+        '本机豆包工作模式不支持参考图（imgforge 的 doubao work 只接受 prompt）；请改用 route: "ark"',
+      );
+    }
     const text = String(prompt || '').trim();
     if (!text) throw new Error('prompt 不能为空');
     const base = resolveOutDir().base;
@@ -539,13 +577,41 @@ export function apply(ctx, config = {}) {
     };
   }
 
-  /** 一次出图：显式 route 优先，否则按「生图偏好」；ark = 火山 API，local = 本机豆包工作模式 */
-  async function coreGenerate({ prompt, size, count, model, route, prefer } = {}) {
+  /**
+   * 一次出图：显式 route 优先，否则按「生图偏好」；ark = 火山 API，local = 本机豆包工作模式。
+   *
+   * @param {object} args 工具/HTTP 入参
+   * @param {{allowLocalFile?: boolean}} options 只有 Agent 工具层允许本机路径
+   */
+  async function coreGenerate({
+    prompt, size, count, model, route, prefer, referenceImages, image,
+  } = {}, { allowLocalFile = false } = {}) {
     const explicit = String(route || '').trim().toLowerCase();
     const pref = readPrefs().defaultRoute || 'ark';
     const useLocal = explicit === 'local' || (!explicit && pref === 'local');
-    if (useLocal) return await coreGenerateLocal({ prompt, count });
-    return await coreGenerateArk({ prompt, size, count, model, prefer });
+
+    // 归一化参考图（含安全校验）；local 路线即便有图也先归一化，好在错误里说清
+    const rawInputs = [];
+    if (Array.isArray(referenceImages)) rawInputs.push(...referenceImages);
+    else if (typeof referenceImages === 'string' && referenceImages.trim()) rawInputs.push(referenceImages);
+    if (typeof image === 'string' && image.trim()) rawInputs.push(image);
+    // 去重：同一张图既写 referenceImages 又写 image 时只算一次
+    const seenRefs = new Set();
+    const dedupedInputs = [];
+    for (const raw of rawInputs) {
+      const key = String(raw == null ? '' : raw).trim();
+      if (!key || seenRefs.has(key)) continue;
+      seenRefs.add(key);
+      dedupedInputs.push(key);
+    }
+    const normalized = dedupedInputs.length
+      ? await normalizeImages(dedupedInputs, { allowLocalFile })
+      : { images: [], sources: [], totalBytes: 0 };
+
+    if (useLocal) {
+      return await coreGenerateLocal({ prompt, count, images: normalized.images });
+    }
+    return await coreGenerateArk({ prompt, size, count, model, prefer }, normalized);
   }
 
   /** 套餐里可用的模型（来自验证缓存）；没缓存返回 null 表示未知 */
@@ -595,7 +661,7 @@ export function apply(ctx, config = {}) {
     return { mode: 'auto', candidates: ids, known, preference };
   }
 
-  async function coreGenerateArk({ prompt, size, count, model, prefer } = {}) {
+  async function coreGenerateArk({ prompt, size, count, model, prefer } = {}, normalized = { images: [], sources: [], totalBytes: 0 }) {
     const text = String(prompt || '').trim();
     if (!text) throw new Error('prompt 不能为空');
     const apiKey = await readApiKey();
@@ -613,23 +679,48 @@ export function apply(ctx, config = {}) {
       base = usable.base;
     }
 
+    const refs = Array.isArray(normalized.images) ? normalized.images : [];
     const pick = planModelCandidates(model, prefer);
+
+    // 有参考图时先按「该模型能收几张」筛候选，避免把必然 400 的请求发出去
+    let candidates = pick.candidates;
+    if (refs.length) {
+      candidates = pick.candidates.filter((id) => refs.length <= referenceLimitFor(id).max);
+      if (!candidates.length) {
+        const first = pick.candidates[0] || defaultModel;
+        const cap = referenceLimitFor(first);
+        if (refs.length > cap.max) {
+          throw new PetError('REFERENCE_TOO_MANY', `参考图 ${refs.length} 张，超过 ${first} 的上限（最多 ${cap.max} 张）`);
+        }
+        throw new PetError('REFERENCE_MODEL_UNSUPPORTED', `当前可用模型都不支持 ${refs.length} 张参考图；可显式指定支持参考图的模型`);
+      }
+    }
+
     const effectiveSize = size || defaultSize;
     const mode = billingModeOf(base);
     const tried = [];
     let lastFail = null;
+    const inputInfo = refs.length
+      ? { count: refs.length, totalBytes: normalized.totalBytes, sources: normalized.sources }
+      : null;
 
-    for (const candidate of pick.candidates) {
+    for (const candidate of candidates) {
       tried.push(candidate);
       const result = await generateImage({
         apiKey, base, model: candidate, prompt: text,
-        size: effectiveSize, count: count || 1,
+        size: effectiveSize, count: count || 1, images: refs,
         outDir: outDirPath(), fileBase: 'doubao_pet',
       });
       if (result.files.length) {
-        const unit = unitPrice(candidate, effectiveSize);
-        const list = unit == null ? 0 : unit * result.files.length;
-        recordGeneration({ model: candidate, size: effectiveSize, count: result.files.length, cash: mode === 'plan' ? 0 : list, list });
+        const unit = requestCost(candidate, effectiveSize, refs.length);
+        const list = unit.listCny == null ? 0 : unit.listCny * result.files.length;
+        const inputCny = unit.inputCny == null ? null : unit.inputCny * result.files.length;
+        recordGeneration({
+          model: candidate, size: effectiveSize, count: result.files.length,
+          cash: mode === 'plan' ? 0 : list, list,
+          inputImages: refs.length ? refs.length * result.files.length : 0,
+          inputCny,
+        });
         return {
           ok: true,
           route: 'ark',
@@ -642,6 +733,7 @@ export function apply(ctx, config = {}) {
           tried,
           files: result.files.map((f) => ({ name: f.name, bytes: f.bytes, path: f.path, url: `${PREFIX}/out/${encodeURIComponent(f.name)}` })),
           errors: result.errors,
+          ...(inputInfo ? { inputImages: { ...inputInfo, costCny: inputCny, cashCny: mode === 'plan' ? 0 : inputCny } } : {}),
         };
       }
       lastFail = result;
@@ -665,6 +757,8 @@ export function apply(ctx, config = {}) {
       availableModels: pick.known ? pick.known.map((m) => m.id) : null,
       files: [],
       errors: (lastFail && lastFail.errors) || [{ message: '出图失败' }],
+      code: (lastFail && lastFail.errors && lastFail.errors[0] && lastFail.errors[0].code) || null,
+      ...(inputInfo ? { inputImages: { ...inputInfo } } : {}),
     };
   }
 
@@ -765,7 +859,21 @@ export function apply(ctx, config = {}) {
 
         if (req.method === 'POST') {
           if (!sameOrigin(req)) return sendJson(res, 403, { error: '跨站请求已拒绝' });
-          const body = await readJson(req);
+          // 出图接口要装得下 data URL 参考图，其余路由维持 64KB
+          const GENERATE_BODY_LIMIT = (MAX_TOTAL_IMAGE_BYTES * 4 / 3) + 1024 * 1024;
+          let body;
+          try {
+            body = await readJson(req, sub === '/api/generate' ? GENERATE_BODY_LIMIT : 64 * 1024);
+          } catch (err) {
+            const tooLarge = /过大/.test(String(err && err.message || ''));
+            return sendJson(res, tooLarge ? 413 : 400, {
+              ok: false,
+              code: tooLarge ? 'REFERENCE_TOO_LARGE' : 'BAD_REQUEST',
+              error: tooLarge
+                ? `请求体过大：参考图请优先用 URL，data URL 总量上限 ${MAX_TOTAL_IMAGE_BYTES / 1024 / 1024}MB`
+                : String(err && err.message || err),
+            });
+          }
 
           if (sub === '/api/key') {
             if (body.clear) { await clearApiKey(); return sendJson(res, 200, { ok: true, cleared: true }); }
@@ -809,8 +917,16 @@ export function apply(ctx, config = {}) {
           }
 
           if (sub === '/api/generate') {
-            try { return sendJson(res, 200, await coreGenerate(body)); }
-            catch (err) { return sendJson(res, 200, { ok: false, error: String(err && err.message || err) }); }
+            try {
+              // HTTP 层禁止本机路径：只接受 URL / data URL
+              return sendJson(res, 200, await coreGenerate(body, { allowLocalFile: false }));
+            } catch (err) {
+              return sendJson(res, 200, {
+                ok: false,
+                code: err && err.code ? err.code : null,
+                error: String(err && err.message || err),
+              });
+            }
           }
 
           if (sub === '/api/deploy-arkcli') {
@@ -856,11 +972,20 @@ export function apply(ctx, config = {}) {
     description: 'Generate images through either route of the Doubao pet plugin: route="ark" (default) calls the Volcengine Ark API with the stored key; route="local" drives the local Doubao desktop client work mode on this machine (free, slower, needs the client + imagegenforge tooling in the workspace). Usage guide: docs/IMAGE_GEN.md in the dsh-doubao-pet plugin package — read it first when you need images. Each call is recorded by the plugin statistics.',
     parameters: {
       prompt: { type: 'string', required: true, description: 'Text-to-image prompt. Chinese works well; include style, composition and background.' },
-      route: { type: 'string', description: 'ark (Volcengine API, default) or local (local Doubao desktop work mode).' },
+      route: { type: 'string', description: 'ark (Volcengine API, default) or local (local Doubao desktop work mode). Reference images require ark — local has no image input channel.' },
       size: { type: 'string', description: 'Ark only: "2K" (default), "4K", or "WxH" such as "1024x1024".' },
       count: { type: 'number', description: 'How many images, 1-4.' },
       model: { type: 'string', description: 'Ark only. Omit or "auto" to let the plugin pick from the models your plan actually supports, ordered by the model preference (fast/speed-first vs quality-first); on UnsupportedModel it falls back to the next model. Pass an exact id to force it; ids not in the plan are rejected with the available list. Call doubao_pet_status to see ark.models (reachable ids + unit price). Known ids: ' + KNOWN_IMAGE_MODELS.join(', ') + '.' },
       prefer: { type: 'string', description: 'Ark only, overrides the saved model preference for this call: "fast" (cheaper/speed first, default) or "quality" (better/more expensive first). Ignored when model is an explicit id.' },
+      referenceImages: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Ark only. Reference images for image-to-image: 1-10 (Seedream 5.5 / 5.0 pro / 5.0 flash) or 1-14 (Seedream 4.0). Each item may be an http(s) URL, a data:image/...;base64,... URL, or (tool calls only) an absolute local file path of a PNG/JPEG/WebP up to 10MB (24MB total). Reference guidance, not exact reproduction.',
+      },
+      image: {
+        type: 'string',
+        description: 'Ark only. Single-image alias of referenceImages (official field name). Passed along with referenceImages when both are given, de-duplicated.',
+      },
     },
     output: {
       schema: {
@@ -871,11 +996,21 @@ export function apply(ctx, config = {}) {
           size: { type: 'string' },
           files: { type: 'array', items: { type: 'object', additionalProperties: true } },
           errors: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          code: { type: 'string' },
+          inputImages: { type: 'object', additionalProperties: true },
         },
       },
       render: (args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2).slice(0, 4000) }],
     },
-    async execute(args) { return await coreGenerate(args || {}); },
+    async execute(args) {
+      try {
+        // 工具层是唯一允许本机路径的入口（Agent 已有读文件能力），HTTP 层禁止
+        return await coreGenerate(args || {}, { allowLocalFile: true });
+      } catch (err) {
+        const code = err && err.code ? `[${err.code}] ` : '';
+        throw new Error(code + String(err && err.message || err));
+      }
+    },
   }));
 
   ctx.logger?.info?.(`[doubao-pet] 输出目录 ${outDirPath()}（来源 ${resolveOutDir().source}）；默认模型 ${defaultModel}；网关候选 ${PLAN_BASE} / ${PAYG_BASE}`);

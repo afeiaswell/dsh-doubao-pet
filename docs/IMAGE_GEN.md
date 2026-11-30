@@ -26,6 +26,79 @@
 | `count` | number | 1–4，默认 1 |
 | `model` | string | 仅 ark。**省略或 `"auto"`** 就由插件在你套餐真正可用的模型里挑，按「模型偏好」排序（见下）；传确切 id 则强制使用，不在套餐里会直接报错并列出可用项 |
 | `prefer` | string | 仅 ark。按次覆盖模型偏好：`"fast"`（便宜 / 快）或 `"quality"`（贵 / 好）。`model` 给了确切 id 时忽略 |
+| `referenceImages` | array | 仅 ark。参考图 1–N 张；元素可为 http(s) URL、`data:image/...;base64,...`、（**仅工具层**）本机绝对路径 |
+| `image` | string | 仅 ark。官方同名字段的单图别名；与 `referenceImages` 同时给时合并去重 |
+
+## 参考图（图生图）
+
+`referenceImages` / `image` 会作为官方 `image` 字段传给 `POST /images/generations`，
+支持单图与多图参考，用于"按参考图保持角色/风格/构图再生成"。
+
+```jsonc
+// 单图（官方字段名）
+{ "prompt": "保持角色设定，换成冬天场景", "image": "https://example.com/char.png" }
+
+// 多图：图一构图 + 图二配色
+{
+  "prompt": "融合图一构图与图二配色，生成海报",
+  "referenceImages": ["https://example.com/a.png", "https://example.com/b.png"],
+  "model": "doubao-seedream-5-0-pro-260628"
+}
+
+// 本机文件（**只允许 Agent 工具调用**，HTTP 接口会拒绝）
+{ "prompt": "改成侧身打招呼", "referenceImages": ["D:\\_\文档\\三国弹射物语\\art\\ai\\doubao_plugin\\ref.png"] }
+```
+
+### 输入形态与限制
+
+| 形态 | 工具层 | HTTP 层 | 说明 |
+|---|---|---|---|
+| `http(s)://` URL | ✅ | ✅ | 原样透传 |
+| `data:image/(png\|jpeg\|webp);base64,...` | ✅ | ✅ | 校验 mime 与体积 |
+| 本机绝对路径 / `file://` | ✅ | ❌ `REFERENCE_FORBIDDEN_LOCAL_PATH` | 工具层读盘后转 data URL；HTTP 层禁止，防任意文件外泄 |
+
+- 单张 ≤ **10MB**，总量 ≤ **24MB**
+- 张数上限：**Seedream 5.5 / 5.0 pro / 5.0 flash = 10 张；Seedream 4.0 = 14 张**；未在官方口径内的模型按 10 张保守处理
+- 自动选模型时：**有参考图则只在"能收下这么多张"的候选里挑**；一个都不满足就直接报错，不会把必然失败的请求发出去
+- **参考 ≠ 精确复刻**：参考图是风格/角色/构图的引导；要求像素级精确编辑时不要依赖这条路
+
+### 参考图计费
+
+参考图会按张计入输入费（已并入统计与气泡的折算值）：
+
+| 模型 | 输入费 |
+|---|---|
+| 5.0 flash / 4.5 / 4.0 | 0（免费） |
+| 5.0 pro | 0.02/张，**首张免费** |
+| 5.5 | 0.05/张 |
+
+返回里的 `inputImages` 会给出本次输入：
+
+```json
+"inputImages": { "count": 1, "totalBytes": 2187523,
+  "sources": [{ "kind": "file", "name": "ref.png", "bytes": 2187523, "mime": "image/png" }],
+  "costCny": 0, "cashCny": 0 }
+```
+
+> `sources` 只给可展示的元信息：**不含完整 URL、不含本地路径、不含 base64**。
+
+### 错误码
+
+| code | 场景 |
+|---|---|
+| `REFERENCE_TOO_MANY` | 张数超过该模型上限 |
+| `REFERENCE_MODEL_UNSUPPORTED` | 模型不支持参考图 / 无候选可满足 |
+| `REFERENCE_BAD_SCHEME` | 既非 URL/data URL，也非合法本机路径；或 data URL 不是 png/jpeg/webp |
+| `REFERENCE_FORBIDDEN_LOCAL_PATH` | **HTTP 层**收到本机路径 |
+| `REFERENCE_FILE_NOT_FOUND` | 工具层路径不存在 |
+| `REFERENCE_NOT_IMAGE` | 文件不是 PNG/JPEG/WebP（按 magic bytes 判断） |
+| `REFERENCE_TOO_LARGE` | 单张 >10MB 或总量 >24MB（HTTP 返回 413） |
+| `LOCAL_ROUTE_NO_REFERENCE` | `route: "local"` 带了参考图 |
+
+### local 路线
+
+本机豆包工作模式（`route: "local"`）**不支持参考图**：`imgforge doubao work` 只接受 prompt，
+没有图片输入通道。带图调用会直接返回 `LOCAL_ROUTE_NO_REFERENCE`，**不会静默降级成纯文生图**。
 
 两条路线的差别：
 
