@@ -12,6 +12,7 @@ import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -134,20 +135,68 @@ export function apply(ctx, config = {}) {
 
   // 宿主进程 cwd 是 DSH 安装目录、workingDirectory.defaultDirectory 也是安装目录，
   // 所以优先取「用户工作区登记表里最近更新的那个」，那才是用户真正在做的项目。
+  // ---- 输出目录：**必须钉住** ----
+  // 之前的策略是"取最近更新的工作区"，用户一换项目，缓存/统计/出图目录就跟着漂，
+  // 表现为"状态时好时坏、额度一会儿又读不出来"。改为：
+  //   1) config.outDir 最高优先
+  //   2) 插件源码所在的工作区（PKG_DIR 的祖先）最稳，优先选它
+  //   3) 首次解析结果写进 ~/.dsh/doubao-pet-state.json，以后固定用它
+  const STATE_FILE = path.join(os.homedir(), '.dsh', 'doubao-pet-state.json');
+  let pinnedBaseCache = null;
+
+  function readPinnedBase() {
+    if (pinnedBaseCache) return pinnedBaseCache;
+    try {
+      const s = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+      if (s && typeof s.base === 'string' && s.base && existsSync(s.base)) {
+        pinnedBaseCache = s.base;
+        return s.base;
+      }
+    } catch { /* 没有状态文件 */ }
+    return '';
+  }
+
+  function pinBase(base) {
+    if (!base || readPinnedBase() === base) { pinnedBaseCache = base || pinnedBaseCache; return; }
+    try {
+      mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+      writeFileSync(STATE_FILE, JSON.stringify({ base, pinnedAt: new Date().toISOString() }, null, 2), 'utf8');
+      pinnedBaseCache = base;
+    } catch { /* 钉不住也不致命 */ }
+  }
+
   const resolveOutDir = () => {
     if (config.outDir) return { dir: path.resolve(config.outDir), source: 'config.outDir', base: path.dirname(config.outDir) };
-    let base = '';
-    let source = '';
+
+    const registered = [];
     try {
       const reg = ctx.get('workspaceRegistry');
       const list = reg && typeof reg.list === 'function' ? reg.list() : [];
-      const usable = (Array.isArray(list) ? list : []).filter((w) => w && (w.path || w.root));
-      if (usable.length) {
-        usable.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-        base = usable[0].path || usable[0].root;
-        source = `workspaceRegistry:${usable[0].title || usable[0].id || 'unknown'}`;
+      for (const w of Array.isArray(list) ? list : []) {
+        const p = w && (w.path || w.root);
+        if (p) registered.push({ path: p, title: w.title || w.id || 'unknown', updatedAt: String(w.updatedAt || '') });
       }
     } catch { /* 服务缺失 */ }
+
+    // 插件源码在自己工作区的 plugins/ 下：这就是最该用的目录
+    const owner = registered
+      .filter((w) => PKG_DIR.toLowerCase().startsWith(path.resolve(w.path).toLowerCase()))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+    if (owner) {
+      pinBase(owner.path);
+      return { dir: path.join(owner.path, 'art', 'ai', 'doubao_plugin'), source: `workspace(plugin):${owner.title}`, base: owner.path };
+    }
+
+    const pinned = readPinnedBase();
+    if (pinned) return { dir: path.join(pinned, 'art', 'ai', 'doubao_plugin'), source: 'pinned', base: pinned };
+
+    let base = '';
+    let source = '';
+    if (registered.length) {
+      registered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      base = registered[0].path;
+      source = `workspaceRegistry:${registered[0].title}`;
+    }
     if (!base) {
       try {
         const wd = ctx.get('workingDirectory');
@@ -155,6 +204,7 @@ export function apply(ctx, config = {}) {
       } catch { /* 服务缺失 */ }
     }
     if (!base) { base = process.cwd(); source = 'process.cwd()'; }
+    pinBase(base);
     return { dir: path.join(base, 'art', 'ai', 'doubao_plugin'), source, base };
   };
 
@@ -879,7 +929,13 @@ export function apply(ctx, config = {}) {
             if (body.clear) { await clearApiKey(); return sendJson(res, 200, { ok: true, cleared: true }); }
             const apiKey = String(body.apiKey || '').trim();
             if (!apiKey) return sendJson(res, 400, { error: 'apiKey 不能为空' });
-            if (!/^ark-[A-Za-z0-9-]{8,}$/.test(apiKey)) return sendJson(res, 400, { error: '看起来不是 ark- 开头的方舟 API Key' });
+            if (!/^ark-[A-Za-z0-9-]{8,}$/.test(apiKey)) {
+              return sendJson(res, 400, {
+                error: '看起来不是 ark- 开头的方舟 API Key',
+                code: 'KEY_FORMAT',
+                hint: '如果你的浏览器自动填入了账号密码，请先点「清空输入」再手动粘贴 ark- 开头的 key',
+              });
+            }
             try { await saveApiKey(apiKey); }
             catch (err) { return sendJson(res, 500, { error: `保存密钥失败：${String(err && err.message || err)}` }); }
             try {

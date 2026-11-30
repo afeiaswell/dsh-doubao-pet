@@ -121,6 +121,8 @@ window.__ModuleLoader__.load({
 .dbpet-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; }
 .dbpet-ok { color: ${T.ok}; } .dbpet-warn { color: ${T.warn}; } .dbpet-err { color: ${T.err}; } .dbpet-dim { color: ${T.dim}; }
 .dbpet-input, .dbpet-select { width: 100%; box-sizing: border-box; border: 1px solid ${T.border}; background: ${T.layer}; color: ${T.text}; border-radius: 8px; padding: 6px 8px; font: inherit; }
+/* 视觉上遮住密钥，但保持 type=text，避免被浏览器密码管理器自动填充 */
+.dbpet-secret { -webkit-text-security: disc; letter-spacing: .04em; }
 .dbpet-input:focus, .dbpet-select:focus { outline: 2px solid ${T.brand}; outline-offset: -1px; }
 .dbpet-field { display: flex; flex-direction: column; gap: 4px; }
 .dbpet-field > label { font-size: 11px; color: ${T.dim}; }
@@ -635,13 +637,33 @@ window.__ModuleLoader__.load({
           : (status && status.ark && status.ark.gatewayError ? h('div', { className: 'dbpet-note is-err' }, status.ark.gatewayError) : null),
         h('div', { className: 'dbpet-field' },
           h('label', null, 'API Key'),
+          // 用 type=text + CSS 遮罩，而不是 type=password：
+          // 密码框是浏览器密码管理器的主要目标，会被自动填进一串无关密码，
+          // 提交后被服务端按格式拒绝，看起来就像"apikey 格式不对"。
           h('input', {
-            className: 'dbpet-input', type: 'password', autoComplete: 'off',
+            className: 'dbpet-input dbpet-secret',
+            type: 'text',
+            name: 'doubao-ark-key-input',
+            inputMode: 'text',
+            autoComplete: 'off',
+            autoCorrect: 'off',
+            autoCapitalize: 'off',
+            spellCheck: false,
+            'data-lpignore': 'true',
+            'data-1p-ignore': 'true',
+            'data-bwignore': 'true',
+            'data-form-type': 'other',
             placeholder: arkKeyOk ? `已保存 ${status.ark.keyHint}（重新填写可覆盖）` : 'ark-…',
-            value: keyInput, onChange: (e) => setKeyInput(e.target.value),
-          })),
+            value: keyInput,
+            onChange: (e) => {
+              // 粘贴/自动填充可能带空白或换行，直接剥掉
+              setKeyInput(e.target.value.replace(/\s+/g, ''));
+            },
+          }),
+          h('div', { className: 'dbpet-sub' }, '只接受 ark- 开头的方舟 API Key；若被浏览器自动填入了密码，点「清空」再手动粘贴')),
         h('div', { className: 'dbpet-inline' },
           h('button', { className: 'dbpet-btn primary', onClick: verifyKey, disabled: busy === 'key' }, busy === 'key' ? '验证中…' : '验证'),
+          h('button', { className: 'dbpet-btn', onClick: () => setKeyInput('') }, '清空输入'),
           h('button', { className: 'dbpet-btn', onClick: loadQuota, disabled: quotaBusy }, quotaBusy ? '查询中…' : '查套餐'),
           h('a', { className: 'dbpet-btn', target: '_blank', rel: 'noreferrer', href: (status && status.links && status.links.arkSubscribe) || 'https://ark.volcengine.com/region:cn-beijing/subscription/agent-plan' }, '开通'),
           arkKeyOk ? h('button', { className: 'dbpet-btn danger', onClick: clearKey, disabled: busy === 'key' }, '清除') : null),
