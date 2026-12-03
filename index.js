@@ -22,9 +22,13 @@ import {
   normalizeImages, referenceLimitFor, PetError,
   MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES,
 } from './lib/ark.js';
-import { probeArkcli, probeDoubao, deployArkcli, probePlan, probePlanUsage, probeDoubaoQuota, relaunchDoubaoWithDebug } from './lib/env.js';
+import { probeArkcli, probeDoubao, deployArkcli, probeDoubaoQuota, relaunchDoubaoWithDebug } from './lib/env.js';
+import { fetchAfpUsage, fetchUsageDetails } from './lib/quota.js';
 const PKG_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CREDENTIAL_KEY = 'DOUBAO_ARK_API_KEY';
+// 额度查询走控制面 V4 签名，需要火山账号的 AK/SK（与 ARK API Key 是两套凭据）
+const CREDENTIAL_ACCESS_KEY = 'VOLC_ACCESS_KEY';
+const CREDENTIAL_SECRET_KEY = 'VOLC_SECRET_KEY';
 const PREFIX = '/doubao-pet';
 
 /** 角色清单：素材全部来自工作区立绘（prepare-assets → trim-assets 处理后） */
@@ -357,12 +361,38 @@ export function apply(ctx, config = {}) {
     } catch { /* 缓存失败不影响主流程 */ }
   }
 
+  /**
+   * 火山套餐额度：唯一入口是控制面 GetAFPUsage（V4 签名）。
+   * 没配 AK/SK 就如实说明——ARK API Key 读不到额度，这是产品边界不是配置问题。
+   */
+  async function coreVolcQuota() {
+    const akSk = await readAkSk();
+    if (!akSk) {
+      return {
+        available: false,
+        reason: '未配置 AK/SK：额度接口在控制面，ARK API Key 读不到额度',
+        hint: '火山引擎控制台 → 访问控制 → 密钥管理，新建一对只读 AK/SK（一次性，之后永久免登录）',
+        source: 'none',
+      };
+    }
+    try {
+      return await fetchAfpUsage(akSk);
+    } catch (err) {
+      return {
+        available: false,
+        reason: String(err && err.message || err),
+        hint: 'V4 签名被拒通常是 AK/SK 不对或没有 Ark 只读权限',
+        source: 'afp',
+      };
+    }
+  }
+
   async function coreUsage(force = false) {
     const cached = readUsageCache();
     if (!force && cached && cached.at && Date.now() - cached.at < USAGE_TTL) return cached.value;
 
     const [volcengine, doubao] = await Promise.all([
-      probePlanUsage().catch((e) => ({ available: false, reason: String(e && e.message || e) })),
+      coreVolcQuota(),
       probeDoubaoQuota().catch((e) => ({ available: false, reason: String(e && e.message || e) })),
     ]);
     const value = { volcengine, doubao, fetchedAt: new Date().toISOString() };
@@ -424,6 +454,19 @@ export function apply(ctx, config = {}) {
     cache.models = null;
     cache.modelsAt = 0;
   }
+
+  // ---- AK/SK（额度查询专用，控制面 V4 签名）----
+  async function readAkSk() {
+    try {
+      const ak = await ctx.credentials.resolve(CREDENTIAL_ACCESS_KEY);
+      const sk = await ctx.credentials.resolve(CREDENTIAL_SECRET_KEY);
+      const accessKey = ak && typeof ak.value === 'string' ? ak.value : '';
+      const secretKey = sk && typeof sk.value === 'string' ? sk.value : '';
+      return accessKey && secretKey ? { accessKey, secretKey } : null;
+    } catch { return null; }
+  }
+
+  const akSkHint = (ak) => (ak ? `…${ak.slice(-6)}` : null);
 
   async function resolveGateways(apiKey) {
     if (cache.gateways && cache.keyFingerprint === fingerprint(apiKey)) return cache.gateways;
@@ -519,6 +562,12 @@ export function apply(ctx, config = {}) {
         cache: arkCache,
         models: cachedReachableModels() || [],
         defaultModel,
+        quota: {
+          // 额度只能通过 AK/SK 走控制面；这里只暴露"配没配"和尾号
+          akSkConfigured: Boolean(await readAkSk()),
+          akSkHint: akSkHint((await readAkSk())?.accessKey),
+          source: 'GetAFPUsage (control plane, V4)',
+        },
       },
       config: { outDir: outDirPath(), outDirSource: resolveOutDir().source, model: defaultModel, size: defaultSize },
       characters,
@@ -901,7 +950,7 @@ export function apply(ctx, config = {}) {
         }
 
         if (req.method === 'GET' && sub === '/api/quota') {
-          try { return sendJson(res, 200, { ok: true, ...(await probePlan()) }); }
+          try { return sendJson(res, 200, { ok: true, ...(await coreVolcQuota()) }); }
           catch (err) { return sendJson(res, 200, { ok: false, error: String(err && err.message || err) }); }
         }
 
@@ -930,6 +979,52 @@ export function apply(ctx, config = {}) {
             });
           }
 
+          if (sub === '/api/aksk') {
+            if (body.clear) {
+              try { await ctx.credentials.unset(CREDENTIAL_ACCESS_KEY); } catch { /* 未设置时忽略 */ }
+              try { await ctx.credentials.unset(CREDENTIAL_SECRET_KEY); } catch { /* 未设置时忽略 */ }
+              try { unlinkSync(usageCacheFile()); } catch { /* 没有缓存也无所谓 */ }
+              return sendJson(res, 200, { ok: true, cleared: true });
+            }
+            const accessKey = String(body.accessKey || '').replace(/\s+/g, '');
+            const secretKey = String(body.secretKey || '').replace(/\s+/g, '');
+            if (!accessKey || !secretKey) return sendJson(res, 400, { ok: false, error: 'accessKey 与 secretKey 都要填' });
+            if (!/^AK[A-Za-z0-9]{10,}$/.test(accessKey)) {
+              return sendJson(res, 400, {
+                ok: false, code: 'AK_FORMAT',
+                error: 'AccessKey 一般以 AK 开头',
+                hint: '若被浏览器自动填充，请先点「清空输入」再手动粘贴',
+              });
+            }
+            try {
+              await ctx.credentials.set(CREDENTIAL_ACCESS_KEY, accessKey);
+              await ctx.credentials.set(CREDENTIAL_SECRET_KEY, secretKey);
+              // 立即验证：真实调一次 GetAFPUsage，签名错了当场就能看出来
+              const usage = await fetchAfpUsage({ accessKey, secretKey });
+              try { unlinkSync(usageCacheFile()); } catch { /* 忽略 */ }
+              return sendJson(res, 200, { ok: true, saved: true, akHint: akSkHint(accessKey), ...usage });
+            } catch (err) {
+              // 存进去也保留（可能是临时网络问题），但要把失败原因说清楚
+              return sendJson(res, 200, {
+                ok: false,
+                saved: true,
+                code: err && err.code || 'AKSK_VERIFY_FAILED',
+                error: String(err && err.message || err),
+              });
+            }
+          }
+
+          if (sub === '/api/usage/details') {
+            const akSk = await readAkSk();
+            if (!akSk) return sendJson(res, 200, { ok: false, error: '未配置 AK/SK' });
+            try {
+              const details = await fetchUsageDetails({ ...akSk, interval: body.interval || 'Day', filter: body.filter });
+              return sendJson(res, 200, { ok: true, ...details });
+            } catch (err) {
+              return sendJson(res, 200, { ok: false, error: String(err && err.message || err) });
+            }
+          }
+
           if (sub === '/api/key') {
             if (body.clear) { await clearApiKey(); return sendJson(res, 200, { ok: true, cleared: true }); }
             const apiKey = String(body.apiKey || '').trim();
@@ -945,7 +1040,11 @@ export function apply(ctx, config = {}) {
             catch (err) { return sendJson(res, 500, { error: `保存密钥失败：${String(err && err.message || err)}` }); }
             try {
               const sync = await coreSyncModels(true);          // 验证时强制刷新一次
-              const plan = await probePlan().catch(() => ({ available: false }));
+              // 套餐档位改成从 AFP 额度接口取（控制面），不再依赖 arkcli/SSO
+              const afp = await coreVolcQuota();
+              const plan = afp.available
+                ? { available: true, plans: [{ key: 'agent-plan', name: 'Agent Plan', tier: afp.planType || '', status: 'active' }] }
+                : { available: false, reason: afp.reason };
               patchArkCache({ plan });
               return sendJson(res, 200, { ok: true, saved: true, keyHint: `…${apiKey.slice(-6)}`, ...sync, plan });
             } catch (err) {

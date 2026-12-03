@@ -206,6 +206,8 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState(null);
       const [busy, setBusy] = useState('');
       const [keyInput, setKeyInput] = useState('');
+      const [akInput, setAkInput] = useState('');
+      const [skInput, setSkInput] = useState('');
       const [verify, setVerify] = useState(null);
       const [modal, setModal] = useState(false);
       const [quota, setQuota] = useState(null);
@@ -414,6 +416,42 @@ window.__ModuleLoader__.load({
       };
 
       // ---- 数据操作 ----
+      /** 保存并验证 AK/SK：额度只能走控制面 V4 签名，签错了当场就能看出来 */
+      const saveAkSk = async () => {
+        const accessKey = akInput.trim();
+        const secretKey = skInput.trim();
+        if (!accessKey || !secretKey) { setNote({ kind: 'err', text: 'AccessKey 与 SecretKey 都要填' }); return; }
+        setBusy('aksk'); setNote(null);
+        try {
+          const r = await postJson('/api/aksk', { accessKey, secretKey });
+          if (r && r.ok) {
+            const w = r.windows || {};
+            const brief = ['fiveHour', 'daily', 'weekly', 'monthly']
+              .map((k) => (w[k] ? `${w[k].used}/${w[k].total}` : null))
+              .filter(Boolean).join(' · ');
+            setNote({ kind: 'ok', text: `AK/SK 验证通过${r.planType ? `（${r.planType}）` : ''}${brief ? `：${brief}` : ''}` });
+            setAkInput(''); setSkInput('');
+            await loadStatus();
+            await loadUsage(true);
+          } else {
+            setNote({ kind: 'err', text: (r && (r.error || r.hint)) || 'AK/SK 验证失败' });
+          }
+        } catch (err) {
+          setNote({ kind: 'err', text: String(err && err.message || err) });
+        } finally { setBusy(''); }
+      };
+
+      const clearAkSk = async () => {
+        setBusy('aksk');
+        try {
+          await postJson('/api/aksk', { clear: true });
+          setNote({ kind: 'ok', text: '已清除 AK/SK' });
+          await loadStatus();
+          await loadUsage(true);
+        } catch (err) { setNote({ kind: 'err', text: String(err && err.message || err) }); }
+        finally { setBusy(''); }
+      };
+
       const verifyKey = async () => {
         const value = keyInput.trim();
         if (!value) { setNote({ kind: 'err', text: '先填 API Key' }); return; }
@@ -450,11 +488,16 @@ window.__ModuleLoader__.load({
         finally { setBusy(''); }
       };
 
+      /** 刷新额度：走 AK/SK → 控制面 GetAFPUsage（与气泡同源），顺带触发一次 usage 刷新 */
       const loadQuota = async () => {
         setQuotaBusy(true);
-        try { setQuota(await api('/api/quota')); }
-        catch (err) { setQuota({ available: false, reason: String(err && err.message || err) }); }
-        finally { setQuotaBusy(false); }
+        try {
+          const r = await api('/api/quota');
+          setQuota(r);
+          await loadUsage(true);
+        } catch (err) {
+          setQuota({ available: false, reason: String(err && err.message || err) });
+        } finally { setQuotaBusy(false); }
       };
 
       /** 重新探测模型（绕过缓存），结果写回服务端缓存 */
@@ -558,11 +601,23 @@ window.__ModuleLoader__.load({
 
       // ---- 额度用量（异步补上；先显示磁盘缓存，不阻塞界面）----
       const usage = usageLive || (status && status.usage) || null;
-      const volcPeriods = usage && usage.volcengine && usage.volcengine.available && Array.isArray(usage.volcengine.items)
-        ? usage.volcengine.items.flatMap((it) => (it.periods || []).map((p) => ({ ...p, tier: it.tier })))
-        : [];
+      const volcQuota = usage && usage.volcengine ? usage.volcengine : null;
+      // 新形态：GetAFPUsage 的四窗口（5h / 今日 / 本周 / 本月）；旧缓存仍兼容 periods
+      const VOLC_WINDOWS = [['fiveHour', '5 小时'], ['daily', '今日'], ['weekly', '本周'], ['monthly', '本月']];
+      const volcPeriods = (() => {
+        if (!volcQuota) return [];
+        if (volcQuota.available && volcQuota.windows) {
+          return VOLC_WINDOWS
+            .map(([key, label]) => ({ label, ...(volcQuota.windows[key] || {}) }))
+            .filter((p) => p && p.total != null);
+        }
+        if (volcQuota.available && Array.isArray(volcQuota.items)) {
+          const map = { '5h': '5 小时', weekly: '本周', monthly: '本月' };
+          return volcQuota.items.flatMap((it) => (it.periods || []).map((p) => ({ ...p, label: map[p.label] || p.label })));
+        }
+        return [];
+      })();
       const doubaoQuota = usage && usage.doubao ? usage.doubao : null;
-      const periodLabel = (label) => ({ '5h': '5 小时', weekly: '本周', monthly: '本月' }[label] || label);
       const localInstalled = Boolean(status && status.doubao && status.doubao.installed);
       const localRunning = Boolean(status && status.doubao && status.doubao.running);
 
@@ -612,6 +667,8 @@ window.__ModuleLoader__.load({
           h('button', { className: 'dbpet-btn', onClick: loadStatus }, '刷新')));
 
       const arkKeyOk = Boolean(status && status.ark && status.ark.keyConfigured);
+      const akSkOk = Boolean(status && status.ark && status.ark.quota && status.ark.quota.akSkConfigured);
+      const akSkHint = (status && status.ark && status.ark.quota && status.ark.quota.akSkHint) || '';
       const arkCache = status && status.ark && status.ark.cache ? status.ark.cache : null;
       const modelList = (verify && Array.isArray(verify.models) && verify.models.length)
         ? verify.models
@@ -635,6 +692,32 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'dbpet-note is-ok' },
             `网关 ${status.ark.gateway.mode === 'plan' ? '套餐订阅' : '按量付费'} · 今日 ${today.ark.count} 张 · ${planMode ? `现金 ¥0 / 折算 ${money(arkList)}` : money(arkCash)}`)
           : (status && status.ark && status.ark.gatewayError ? h('div', { className: 'dbpet-note is-err' }, status.ark.gatewayError) : null),
+        // ---- 额度来源：AK/SK（控制面）----
+        h('div', { className: 'dbpet-field' },
+          h('label', null, `火山额度 AK/SK${akSkOk ? `（已配置 ${akSkHint}）` : '（必填，用于查额度）'}`),
+          h('input', {
+            className: 'dbpet-input dbpet-secret',
+            type: 'text', name: 'doubao-volc-ak', autoComplete: 'off', spellCheck: false,
+            'data-lpignore': 'true', 'data-1p-ignore': 'true', 'data-bwignore': 'true', 'data-form-type': 'other',
+            placeholder: akSkOk ? '已保存（重新填写可覆盖）' : 'AccessKey（AK 开头）',
+            value: akInput,
+            onChange: (e) => setAkInput(e.target.value.replace(/\s+/g, '')),
+          }),
+          h('input', {
+            className: 'dbpet-input dbpet-secret',
+            type: 'text', name: 'doubao-volc-sk', autoComplete: 'off', spellCheck: false,
+            'data-lpignore': 'true', 'data-1p-ignore': 'true', 'data-bwignore': 'true', 'data-form-type': 'other',
+            placeholder: akSkOk ? 'SecretKey 已保存' : 'Secret AccessKey',
+            value: skInput,
+            onChange: (e) => setSkInput(e.target.value.replace(/\s+/g, '')),
+          }),
+          h('div', { className: 'dbpet-inline' },
+            h('button', { className: 'dbpet-btn primary', onClick: saveAkSk, disabled: busy === 'aksk' },
+              busy === 'aksk' ? '验证中…' : '保存并验证'),
+            h('button', { className: 'dbpet-btn', onClick: () => { setAkInput(''); setSkInput(''); } }, '清空输入'),
+            akSkOk ? h('button', { className: 'dbpet-btn danger', onClick: clearAkSk, disabled: busy === 'aksk' }, '清除') : null),
+          h('div', { className: 'dbpet-sub' },
+            '额度接口在控制面，只认 V4 签名：ARK API Key 读不到额度。AK/SK 一次性配置，之后永久免登录；建议用只读子账号。')),
         h('div', { className: 'dbpet-field' },
           h('label', null, 'API Key'),
           // 用 type=text + CSS 遮罩，而不是 type=password：
@@ -687,10 +770,14 @@ window.__ModuleLoader__.load({
         quota
           ? h('div', { className: 'dbpet-note' + (quota.available ? ' is-ok' : '') },
             quota.available
-              ? ((quota.plans && quota.plans.length)
-                ? quota.plans.map((p) => `${p.name || p.key}${p.tier ? ' / ' + p.tier : ''}${p.status ? ' · ' + p.status : ''}`).join('；')
-                : 'Ark CLI 已应答，但没有返回套餐列表')
-              : `${quota.reason || '不可用'}${quota.detail ? '：' + quota.detail : ''}`)
+              ? (() => {
+                const w = quota.windows || {};
+                const rows = [['fiveHour', '5 小时'], ['daily', '今日'], ['weekly', '本周'], ['monthly', '本月']]
+                  .map(([k, label]) => (w[k] ? `${label} ${w[k].used}/${w[k].total}（${w[k].percent}%）` : null))
+                  .filter(Boolean);
+                return `${quota.planType ? quota.planType + ' · ' : ''}${rows.length ? rows.join(' · ') : '接口已应答但没有额度窗口'}`;
+              })()
+              : `${quota.reason || '不可用'}${quota.hint ? ' · ' + quota.hint : ''}`)
           : null);
 
       const appearanceTab = h('div', { className: 'dbpet-body' },
@@ -775,10 +862,11 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dbpet-bubble-sep' }, '额度'),
         volcPeriods.length
           ? volcPeriods.map((p) => h('div', { className: 'dbpet-bubble-row', key: `v-${p.label}` },
-            h('span', null, `火山 ${periodLabel(p.label)}`),
+            h('span', null, `火山 ${p.label}`),
             h('b', { title: p.resetAt ? `重置：${fmtTime(p.resetAt)}` : '' },
               `${p.used}/${p.total}  ${p.total ? ((p.used / p.total) * 100).toFixed(2) : '0.00'}%`)))
-          : h('div', { className: 'dbpet-bubble-row' }, h('span', null, '火山额度'), h('b', { className: 'dbpet-dim' }, '未读取')),
+          : h('div', { className: 'dbpet-bubble-row' }, h('span', null, '火山额度'),
+            h('b', { className: 'dbpet-dim', title: (volcQuota && volcQuota.reason) || '' }, '需 AK/SK')),
         h('div', { className: 'dbpet-bubble-row' }, h('span', null, '豆包额度'),
           doubaoQuota && doubaoQuota.available
             ? h('b', null, `${doubaoQuota.used}/${doubaoQuota.total}  ${((doubaoQuota.used / doubaoQuota.total) * 100).toFixed(2)}%`)

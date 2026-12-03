@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## 0.4.0 — 2026-12-03
+
+额度改为**控制面 V4 签名**，彻底摆脱浏览器登录（SSO）。
+
+- 新增 `lib/volc-sign.js`：零依赖实现火山引擎 OpenAPI V4 签名（HMAC-SHA256）
+- 新增 `lib/quota.js`：`GetAFPUsage`（**5 小时 / 今日 / 本周 / 本月** 四窗口）+ `GetUsageDetails`（明细）
+- 火山引擎页新增 **AK/SK** 配置区（保存即验证，同样防浏览器自动填充）
+- 气泡与额度显示改为四窗口，标注套餐档位
+- **移除对 arkcli/SSO 的额度依赖**：没配 AK/SK 时明确显示「未配置 AK/SK」，不再触发登录
+- 新增 `POST /api/aksk`（保存/清除）、`POST /api/usage/details`；`GET /api/quota` 改走 AFP
+- 新增 `tools/test-afp-quota.mjs`：8 项断言（签名结构、四窗口解析、错误处理、插件集成）
+
+### 归因说明（重要）
+
+实测证明 **ARK API Key 无法读取任何额度信息**：
+
+- `/api/v3` 与 `/api/plan/v3` 下 17 个候选额度路径全部 404
+- 生成响应头无 `rate-limit`/`quota` 字段；超额只返回 429，不含剩余量
+- 控制面 `GetAFPUsage` 契约 `security` 只声明 `VolcSignatureV4`；用 `Bearer <ark-key>` 实测返回
+  `400 InvalidAuthorization`
+- 两把 key × 4 种鉴权头 × 17 路径 × 2 网关穷举无果
+- 同期 `arkcli` 的 SSO refresh token 也再次失效（`refresh_token is invalid`），印证 SSO 不可持久
+
+详见 [`docs/QUOTA.md`](docs/QUOTA.md)。
+
 ## 0.3.1 — 2026-11-30
 
 修复三个真实问题（均已复现、定位、验证）：

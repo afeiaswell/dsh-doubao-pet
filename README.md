@@ -78,7 +78,8 @@ Web 界面角落的**豆包桌宠**：悬浮看开销与额度、点击捏一下
 今日合计     11 张
 ```
 
-- **火山额度**来自 `arkcli usage plan`，与控制台「用量」三行一致（5h / 本周 / 本月，含重置时间 tooltip）
+- **火山额度**来自**控制面 `GetAFPUsage`**（V4 签名，需 AK/SK），四窗口：5 小时 / 今日 / 本周 / 本月，含套餐档位与重置时间。
+  ⚠️ **ARK API Key 读不到额度**（数据面没有额度端点、响应头也不带），必须配一次 AK/SK：见 [`docs/QUOTA.md`](docs/QUOTA.md)
 - **豆包额度自动读取**：在客户端页面上下文里直接调它自己的额度接口
   `POST /alice/commerce/sale/subscription/quota/summary/?aid=582478`
   （页面 cookie 自带登录态，**不需要签名参数、不需要打开任何界面、不闪窗口**，约 235ms）。
@@ -146,7 +147,7 @@ API Key 只存在于 credentials（记录键 `DOUBAO_ARK_API_KEY`），不写配
 | 接口 | 内容 | 耗时 |
 |---|---|---|
 | `GET /api/status` | 环境、角色、今日统计、上次额度缓存、生图偏好 | 冷 730ms / 热 3–5ms（环境探测有 15s 内存 TTL） |
-| `GET /api/usage` | 火山 `arkcli usage plan` + 豆包静默扫描（并发） | 首次 1.8s，之后 5 分钟内 **3ms**（磁盘缓存） |
+| `GET /api/usage` | 火山 `GetAFPUsage`（V4 签名）+ 豆包静默扫描（并发） | 首次约 1s，之后 5 分钟内 **3ms**（磁盘缓存） |
 | `GET /api/prefs` / `POST /api/prefs` | 生图偏好（ark / local） | <5ms |
 
 额度结果落盘到 `<outDir>/_usage_cache.json`，重启后仍能先显示上次值再后台刷新。
